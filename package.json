@@ -1,6 +1,6 @@
 {
   "name": "lingjing-music",
-  "version": "0.1.7",
+  "version": "0.1.9",
   "private": true,
   "description": "聆境音乐 · 轻量桌面播放器",
   "scripts": {
@@ -9,7 +9,7 @@
     "dist:mac": "tauri build --bundles app,dmg",
     "dist:win": "tauri build --bundles nsis",
     "legacy": "node server.js",
-    "test": "node --test tests/native-bridge.test.cjs"
+    "test": "node --test tests/native-bridge.test.cjs tests/native-playback.test.cjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"

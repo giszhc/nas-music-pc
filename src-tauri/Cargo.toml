@@ -1,6 +1,6 @@
 [package]
 name = "lingjing-music"
-version = "0.1.7"
+version = "0.1.9"
 edition = "2021"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -14,9 +14,12 @@ lofty = "0.22"
 rfd = "0.15"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "system-proxy"] }
 url = "2"
+tiny_http = "0.12"
+uuid = { version = "1", features = ["v4"] }
 [profile.release]
 opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# macOS 上 WebKit 取消媒体请求时，wry 需要捕获 Objective-C 异常。
+panic = "unwind"

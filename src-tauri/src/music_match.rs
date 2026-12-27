@@ -289,6 +289,35 @@ pub async fn match_songs(title: String, artist: String, duration: f64) -> Result
     .await
     .map_err(|e| e.to_string())?
 }
+fn group_picture<'a>(data: &'a Value, artist: &str, album: &str) -> Option<&'a str> {
+    let same = |s: &str, target: &str| s.trim().to_lowercase() == target.trim().to_lowercase();
+    let portrait = album.is_empty();
+    let rows = data["result"][if portrait { "artists" } else { "albums" }].as_array()?;
+    for row in rows {
+        if !same(row["name"].as_str().unwrap_or(""), if portrait { artist } else { album }) { continue; }
+        if !portrait && !same(row["artist"]["name"].as_str().unwrap_or(""), artist)
+            && !row["artists"].as_array().is_some_and(|list| list.iter().any(|a| same(a["name"].as_str().unwrap_or(""),artist))) { continue; }
+        for field in if portrait { ["img1v1Url","picUrl"] } else { ["picUrl","blurPicUrl"] } {
+            if let Some(url) = row[field].as_str().filter(|url| !url.is_empty()) { return Some(url); }
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn group_artwork(artist: String, album: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if artist.trim().is_empty() || artist == "未知歌手" { return Ok(None); }
+        let query = format!("{artist} {album}");
+        let data = Client::builder().timeout(Duration::from_secs(6)).build().map_err(|e|e.to_string())?
+            .get("https://music.163.com/api/cloudsearch/pc")
+            .query(&[("s",query.trim()),("type",if album.is_empty() {"100"} else {"10"}),("limit","12")])
+            .send().map_err(|e|e.to_string()).and_then(json)?;
+        let image = group_picture(&data,&artist,&album).map(|s|s.replacen("http://","https://",1))
+            .filter(|s|url::Url::parse(s).is_ok_and(|u|cover_host(&u)));
+        Ok(image)
+    }).await.map_err(|e|e.to_string())?
+}
 fn cover_host(url: &url::Url) -> bool {
     let host = url.host_str().unwrap_or("");
     url.scheme() == "https"
@@ -543,6 +572,31 @@ mod lyric_tests {
             let result = find_lyrics(&client, title, artist, 0.0, "").unwrap();
             assert_eq!(result["ok"], true, "{title} 未匹配到歌词");
             println!("{title} / {artist}: {} 字符，来源 {}", result["lrc"].as_str().unwrap().len(), result["source"]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod group_picture_tests {
+    use super::*;
+    #[test]
+    fn album_art_requires_matching_artist_and_album() {
+        let data = serde_json::json!({"result":{"albums":[
+            {"name":"精选","artist":{"name":"乙"},"picUrl":"wrong"},
+            {"name":"精选","artist":{"name":"甲"},"picUrl":"right"}
+        ]}});
+        assert_eq!(group_picture(&data,"甲","精选"),Some("right"));
+        assert_eq!(group_picture(&data,"丙","精选"),None);
+    }
+
+    #[test]
+    #[ignore = "联网核验真实歌手头像和专辑封面"]
+    fn live_group_artwork() {
+        for (artist,album) in [("飞轮海",""),("刘德华","劲歌精选")] {
+            let url = tauri::async_runtime::block_on(group_artwork(artist.into(),album.into())).unwrap().unwrap();
+            let response = Client::new().get(url).send().unwrap().error_for_status().unwrap();
+            assert!(response.headers()["content-type"].to_str().unwrap().starts_with("image/"));
+            assert!(!response.bytes().unwrap().is_empty());
         }
     }
 }

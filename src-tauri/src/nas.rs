@@ -133,7 +133,7 @@ pub(crate) fn scan_folder(handle: &tauri::AppHandle, path: &str) -> Result<Vec<S
                         if !n.starts_with('.') && !n.starts_with('@') && !n.starts_with('#') {
                             dirs.push(p.to_string())
                         }
-                    } else if crate::audio(std::path::Path::new(n)) {
+                    } else if crate::library_media(std::path::Path::new(n)) {
                         let title = std::path::Path::new(n)
                             .file_stem()
                             .unwrap_or_default()
@@ -195,6 +195,21 @@ pub fn stream(
             .unwrap()
             .clone()
             .ok_or("请先连接群晖")?;
+        if request.uri().query().unwrap_or("").split('&').any(|v| v == "thumb=1") {
+            let response = session.client.get(format!("{}/webapi/entry.cgi", session.base))
+                .query(&[("api", "SYNO.FileStation.Thumb"), ("version", "2"), ("method", "get"),
+                         ("path", path.as_str()), ("size", "medium"), ("_sid", &session.sid)])
+                .header("X-SYNO-TOKEN", &session.token).send().map_err(|e| e.to_string())?;
+            let mime = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").to_owned();
+            if !matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp" | "image/gif") {
+                return Err("没有缩略图".into());
+            }
+            let mut image = Vec::new();
+            response.take(2 * 1024 * 1024 + 1).read_to_end(&mut image).map_err(|e| e.to_string())?;
+            if image.len() > 2 * 1024 * 1024 { return Err("缩略图过大".into()); }
+            return tauri::http::Response::builder().header("Content-Type", mime)
+                .body(image).map_err(|e| e.to_string());
+        }
         let start = request
             .headers()
             .get("range")
@@ -210,7 +225,9 @@ pub fn stream(
             .and_then(|x| x.split('-').nth(1))
             .and_then(|x| x.parse::<u64>().ok())
             .unwrap_or(u64::MAX);
-        let end = requested_end.min(start.saturating_add(2 * 1024 * 1024 - 1));
+        // 自定义协议要等整段返回才能交给播放器。首次取一个小段，连续播放再取大段。
+        let chunk_size = if start < 256 * 1024 { 256 * 1024 } else { 2 * 1024 * 1024 };
+        let end = requested_end.min(start.saturating_add(chunk_size - 1));
         let r = session
             .client
             .get(format!("{}/webapi/entry.cgi", session.base))
@@ -245,7 +262,7 @@ pub fn stream(
         if bytes.len() > 2 * 1024 * 1024 {
             return Err("音频分段超过限制".into());
         }
-        response.body(bytes).map_err(|e| e.to_string())
+        response.header("Content-Length", bytes.len()).body(bytes).map_err(|e| e.to_string())
     })();
     result.unwrap_or_else(|e| {
         tauri::http::Response::builder()
@@ -363,4 +380,152 @@ pub fn nas_session(app: tauri::AppHandle) -> Value {
         Some(s) => json!({"connected": true, "base": s.base}),
         None => json!({"connected": false}),
     }
+}
+
+#[tauri::command]
+pub async fn nas_video_frame(app: tauri::AppHandle, path: String) -> Result<tauri::ipc::Response, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let stored = format!("nas:{path}");
+        if !app.state::<State>().library.lock().unwrap().songs.iter().any(|s| s.path == stored) {
+            return Err("视频不在音乐库".to_string());
+        }
+        let session = app.state::<NasState>().0.lock().unwrap().clone().ok_or("请先连接群晖")?;
+        let mut url = url::Url::parse(&format!("{}/webapi/entry.cgi", session.base)).map_err(|_| "地址无效")?;
+        url.query_pairs_mut().extend_pairs([
+            ("api", "SYNO.FileStation.Download"), ("version", "2"), ("method", "download"),
+            ("mode", "open"), ("path", path.as_str()), ("_sid", &session.sid), ("SynoToken", &session.token),
+        ]);
+        // 通过标准输入传递地址，进程参数与日志不包含会话凭证。
+        let executable = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+            .into_iter().find(|p| std::path::Path::new(p).is_file()).unwrap_or("ffmpeg");
+        let mut child = Command::new(executable).args([
+            "-loglevel","quiet","-protocol_whitelist","pipe,http,https,tcp,tls",
+            "-f","concat","-safe","0","-i","pipe:0","-map","0:v:0","-frames:v","1",
+            // 从第五帧开始，在缩小后的图像上跳过几乎全黑的画面。
+            "-vf","trim=end=30,select='eq(n,4)+gt(n,4)*gte(t-prev_selected_t,0.75)',crop='min(iw,ih)':'min(iw,ih)',scale=240:240,blackframe=amount=0:threshold=38,metadata=mode=select:key=lavfi.blackframe.pblack:value=96:function=less","-threads","1","-f","image2pipe","-c:v","mjpeg","pipe:1",
+        ]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+          .spawn().map_err(|_| "系统解码器不可用")?;
+        if let Some(mut input) = child.stdin.take() {
+            let _ = writeln!(input, "ffconcat version 1.0\nfile '{}'\noption rw_timeout 8000000", url.as_str().replace('\'', "%27"));
+        }
+        let frame = child.wait_with_output().map_err(|_| "读取首帧失败")?;
+        if !frame.status.success() || !frame.stdout.starts_with(&[0xff,0xd8]) { return Err("没有可解码的首帧".into()); }
+        Ok(tauri::ipc::Response::new(frame.stdout))
+    }).await.map_err(|e| e.to_string())?
+}
+
+// 只为当前选择的视频签发本机地址。群晖会话凭证保留在原生进程内。
+#[derive(Default)]
+pub struct VideoRelay(Mutex<Option<(String, String, String)>>);
+
+#[tauri::command]
+pub fn nas_video_url(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    use tiny_http::{Header, Method, Response, Server};
+    let stored = format!("nas:{path}");
+    if !app.state::<State>().library.lock().unwrap().songs.iter().any(|s| s.path == stored) {
+        return Err("视频不在音乐库".into());
+    }
+    let state = app.state::<VideoRelay>();
+    let mut active = state.0.lock().unwrap();
+    if let Some((base, token, current)) = active.as_ref() {
+        if current == &path { return Ok(format!("{base}/{token}")); }
+    }
+    let token = uuid::Uuid::new_v4().to_string();
+    let base = if let Some((base, _, _)) = active.as_ref() {
+        base.clone()
+    } else {
+        let server = Server::http("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let base = format!("http://{}", server.server_addr());
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            let client = reqwest::blocking::Client::new();
+            for req in server.incoming_requests() {
+                let selected = handle.state::<VideoRelay>().0.lock().unwrap().clone();
+                let route = req.url().trim_start_matches('/');
+                let token = route.strip_suffix("/compatible").unwrap_or(route);
+                let compatible = token != route;
+                let Some((base, token, path)) = selected.filter(|(_, t, _)| t == token) else {
+                    let _ = req.respond(Response::empty(404)); continue;
+                };
+                if !matches!(req.method(), Method::Get | Method::Head) {
+                    let _ = req.respond(Response::empty(405)); continue;
+                }
+                let session = handle.state::<NasState>().0.lock().unwrap().clone();
+                let Some(session) = session else { let _ = req.respond(Response::empty(403)); continue; };
+                let client = client.clone();
+                std::thread::spawn(move || {
+                    if compatible {
+                        use std::process::{Command, Stdio};
+                        let headers = vec![Header::from_bytes("Content-Type","video/mp4").unwrap(),
+                            Header::from_bytes("Access-Control-Allow-Origin","*").unwrap()];
+                        if req.method() == &Method::Head {
+                            let _ = req.respond(Response::empty(200).with_header(headers[0].clone()).with_header(headers[1].clone()));
+                            return;
+                        }
+                        let program = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].into_iter()
+                            .find(|p| std::path::Path::new(p).is_file()).unwrap_or("ffmpeg");
+                        let result = Command::new(program).args(["-nostdin","-loglevel","error","-i",
+                            &format!("{base}/{token}"),"-map","0:v:0","-map","0:a:0?","-c:v","libx264",
+                            "-preset","veryfast","-pix_fmt","yuv420p","-g","30","-c:a","aac",
+                            "-ac","2","-movflags","frag_keyframe+empty_moov+default_base_moof",
+                            "-f","mp4","pipe:1"]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+                        if let Ok(mut child) = result {
+                            let output = child.stdout.take().unwrap();
+                            let _ = req.respond(Response::new(200.into(), headers, output, None, None));
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        } else { let _ = req.respond(Response::empty(503)); }
+                        return;
+                    }
+                    let mut upstream = client.get(format!("{}/webapi/entry.cgi", session.base))
+                        .query(&[("api","SYNO.FileStation.Download"),("version","2"),("method","download"),
+                            ("mode","open"),("path",&path),("_sid",&session.sid)])
+                        .header("X-SYNO-TOKEN", session.token);
+                    if let Some(range) = req.headers().iter().find(|h| h.field.equiv("Range")) {
+                        upstream = upstream.header("Range", range.value.as_str());
+                    }
+                    let Ok(body) = upstream.send() else { let _ = req.respond(Response::empty(502)); return; };
+                    let mut headers = vec![Header::from_bytes("Access-Control-Allow-Origin","*").unwrap()];
+                    for name in ["Content-Type","Content-Range","Accept-Ranges"] {
+                        if let Some(value) = body.headers().get(name) {
+                            if let Ok(h) = Header::from_bytes(name, value.as_bytes()) { headers.push(h); }
+                        }
+                    }
+                    let len = body.content_length().and_then(|n| usize::try_from(n).ok());
+                    let _ = req.respond(Response::new(body.status().as_u16().into(), headers, body, len, None));
+                });
+            }
+        });
+        base
+    };
+    let url = format!("{base}/{token}");
+    *active = Some((base, token, path));
+    Ok(url)
+}
+
+#[tauri::command]
+pub async fn library_video_preview(app: tauri::AppHandle, path: String, seconds: u32) -> Result<tauri::ipc::Response, String> {
+    if !app.state::<State>().library.lock().unwrap().songs.iter().any(|song| song.path == path) {
+        return Err("视频不在音乐库".into());
+    }
+    let source = match path.strip_prefix("nas:") {
+        Some(remote) => nas_video_url(app, remote.to_owned())?,
+        None => path,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let program = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].into_iter()
+            .find(|p| std::path::Path::new(p).is_file()).unwrap_or("ffmpeg");
+        let output = std::process::Command::new(program)
+            .args(["-nostdin","-loglevel","error","-ss",&seconds.to_string(),"-i",&source,
+                "-map","0:v:0","-frames:v","1","-vf","scale=448:-2","-threads","1",
+                "-pix_fmt","yuvj420p","-c:v","mjpeg","-f","image2pipe","pipe:1"])
+            .output().map_err(|_| "预览解码器不可用")?;
+        if !output.status.success() || !output.stdout.starts_with(&[0xff, 0xd8]) {
+            return Err("此时间点没有可读取的画面".to_owned());
+        }
+        Ok(tauri::ipc::Response::new(output.stdout))
+    }).await.map_err(|e| e.to_string())?
 }

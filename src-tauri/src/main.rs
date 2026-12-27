@@ -55,7 +55,7 @@ fn save(app: &tauri::AppHandle, lib: &Library) -> Result<(), String> {
     }
     std::fs::rename(tmp, p).map_err(|e| e.to_string())
 }
-fn audio(path: &Path) -> bool {
+fn library_media(path: &Path) -> bool {
     path.extension()
         .and_then(|x| x.to_str())
         .map(|x| {
@@ -73,6 +73,19 @@ fn audio(path: &Path) -> bool {
                     | "wma"
                     | "ape"
                     | "alac"
+                    | "mp4"
+                    | "m4v"
+                    | "mov"
+                    | "mkv"
+                    | "avi"
+                    | "webm"
+                    | "ts"
+                    | "m2ts"
+                    | "wmv"
+                    | "flv"
+                    | "mpg"
+                    | "mpeg"
+                    | "ogv"
             )
         })
         .unwrap_or(false)
@@ -134,7 +147,7 @@ fn scan(roots: Vec<String>, previous: &[Song], progress: impl Fn(usize)) -> Libr
                 }
             };
             let p = entry.path();
-            if !entry.file_type().is_file() || !audio(p) {
+            if !entry.file_type().is_file() || !library_media(p) {
                 continue;
             }
             let canonical = match p.canonicalize() {
@@ -433,6 +446,7 @@ fn main() {
             busy: Mutex::new(false),
         })
         .manage(nas::NasState::default())
+        .manage(nas::VideoRelay::default())
         .register_asynchronous_uri_scheme_protocol("nas", |ctx, request, responder| {
             let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
@@ -506,6 +520,9 @@ fn main() {
             nas::discover_nas,
             nas::connect_nas,
             nas::import_nas,
+            nas::nas_video_frame,
+            nas::library_video_preview,
+            nas::nas_video_url,
             nas::browse_nas,
             nas::disconnect_nas,
             remove_source,
@@ -513,6 +530,7 @@ fn main() {
             confirm_action,
             music_match::match_songs,
             music_match::search_lyrics,
+            music_match::group_artwork,
             music_match::cache_cover
         ])
         .build(tauri::generate_context!())
@@ -562,6 +580,13 @@ mod tests {
         v.extend(16000u32.to_le_bytes());
         v.extend(vec![0u8; 16000]);
         v
+    }
+    #[test]
+    fn library_accepts_music_video_extensions() {
+        for name in ["现场.MP4", "音乐.m4v", "演出.MkV", "合唱.mov"] {
+            assert!(library_media(Path::new(name)));
+        }
+        assert!(!library_media(Path::new("现场.mp4.lrc")));
     }
     #[test]
     fn recursive_scan_deduplicates_and_reads_audio() {

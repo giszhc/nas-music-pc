@@ -1183,11 +1183,12 @@ function animateVideoPage(open) {
 }
 
 async function openPlayer(itemId, epIndex = 0) {
+  AU.requestId++;
   const els = playerEls();
   els.root.classList.add('is-immersive');
   // 视频与音频互斥：切到视频时把音频收起来（不销毁队列）
   if (AU.open) hideAudioPage();
-  if (AU.data) auEl().pause();
+  if (AU.data) pauseAudio();
   $('#miniBar').hidden = true;
   const entering = !videoPageOpen;
   els.root.hidden = false;
@@ -1330,7 +1331,13 @@ function applySrc(target) {
   const direct = canSeek();
   Player.base = direct ? 0 : target;
   Player.resumeTo = direct ? target : 0;
-  els.video.src = srcFor(direct ? 0 : target);
+  const url = srcFor(direct ? 0 : target);
+  if (Player.data.song?.path?.startsWith('nas:') && url.startsWith('http://127.0.0.1:')) {
+    els.video.crossOrigin = 'anonymous';
+  } else {
+    els.video.removeAttribute('crossorigin');
+  }
+  els.video.src = url;
   els.video.load();
   applySubtitleTrack();
   updateBar(target, Player.duration);
@@ -1342,7 +1349,15 @@ function renderRecommend(currentId, type) {
   const wrap = $('#ppReco');
   const row = $('#ppRecoRow');
   if (!wrap || !row) return;
-  if (Player.data?.song?.video && typeof renderImmersiveRecommendations === 'function') { renderImmersiveRecommendations(currentId); return; }
+  if (Player.data?.song?.onlineSource && Player.data.song.video && typeof renderImmersiveRecommendations === 'function') { renderImmersiveRecommendations(currentId); return; }
+  if (Player.data?.song?.video && !Player.data.song.onlineSource) {
+    const videos = window.Lingjing.libraryVideos().filter(song => song.id !== currentId).slice(0, 14);
+    wrap.hidden = !videos.length;
+    row.innerHTML = videos.map(song => `<a class="pp-reco-item" href="#/play/${esc(song.id)}/0">
+      ${musicSongCover(song)}<span><b>${esc(song.title)}</b><small>${esc(song.artist)}</small></span></a>`).join('');
+    if ($('#player').classList.contains('recommendations-open')) observeSongFrames(row);
+    return;
+  }
   const all = allItems().filter((i) => i.id !== currentId);
   if (!all.length) {
     wrap.hidden = true;
@@ -1500,9 +1515,19 @@ async function fetchVideoPreview() {
   try {
     let src = state.cache.get(target.key);
     if (!src) {
-      const response = await fetch(target.url, { signal: controller.signal });
-      if (!response.ok) throw new Error('预览暂不可用');
-      src = URL.createObjectURL(await response.blob());
+      let blob;
+      if (target.path) {
+        const bytes = await window.__TAURI__.core.invoke('library_video_preview', {
+          path: target.path, seconds: target.timestamp
+        });
+        blob = new Blob([bytes], {type: 'image/jpeg'});
+      } else {
+        const response = await fetch(target.url, {signal: controller.signal});
+        if (!response.ok || !response.headers.get('content-type')?.startsWith('image/')) throw new Error('预览暂不可用');
+        blob = await response.blob();
+      }
+      if (controller.signal.aborted) return;
+      src = URL.createObjectURL(blob);
       state.cache.set(target.key, src);
       while (state.cache.size > 60) {
         const key = state.cache.keys().next().value;
@@ -1536,7 +1561,8 @@ function showVideoPreview(time, x) {
   const key = `${Player.itemId}:${Player.epIndex}:${timestamp}`;
   if (videoPreviewState.wanted?.key === key) return;
   const url = `/api/video-preview?item=${encodeURIComponent(Player.itemId)}&ep=${Player.epIndex}&time=${timestamp}`;
-  videoPreviewState.wanted = { key, url };
+  const song = Player.data.song;
+  videoPreviewState.wanted = { key, url, timestamp, path: song?.video && !song.onlineSource ? song.path : null };
   const cached = videoPreviewState.cache.get(key);
   $('#pPreviewImage').hidden = !cached;
   if (cached) $('#pPreviewImage').src = cached;
@@ -1796,6 +1822,7 @@ function saveProgress(force = false) {
 }
 
 function closePlayer() {
+  observeSongFrames();
   resetVideoPreview();
   const els = playerEls();
   persistVideoSession();
@@ -1909,6 +1936,21 @@ function bindPlayer() {
     if (!els.video.currentSrc) return;
     const d = Player.data;
     const code = els.video.error && els.video.error.code;
+    if (d?.song?.path?.startsWith('nas:') && d.song.video && /^http:\/\/127\.0\.0\.1:/.test(d.url)) {
+      if (els.video.currentSrc !== d.url && els.video.currentSrc !== d.url + '/compatible') return;
+      if (els.video.currentSrc === d.url) {
+        showLoading(true);
+        showBigPlay(false);
+        els.video.src = d.url + '/compatible';
+        els.video.play().catch(() => { if (!els.video.error) showBigPlay(true); });
+        toast('原视频读取失败，正在尝试兼容播放');
+      } else {
+        showLoading(false);
+        showBigPlay(true);
+        toast('兼容播放也未成功，请检查群晖文件是否可读取');
+      }
+      return;
+    }
     if (d && !d.audio && (code === 3 || code === 4) && Player.recovery !== 'transcode') {
       const position = absoluteTime();
       Player.recovery = useDirect() ? 'remux' : 'transcode';
@@ -1991,6 +2033,7 @@ function bindPlayer() {
       const open = root.classList.toggle('recommendations-open');
       root.querySelector('[data-pact="recommendations"]').setAttribute('aria-expanded', String(open));
       $('#ppReco').inert = !open;
+      observeSongFrames(open ? $('#ppRecoRow') : null);
       if (!open) root.querySelector('.pp-reco-toggle').focus();
       return;
     }
@@ -2144,6 +2187,7 @@ function bindPlayer() {
  * 这里是酷狗式的三栏视图（歌曲表格 / 歌手 / 专辑），支持按歌手、专辑筛选。
  */
 const MUSIC = {
+  layout: localStorage.getItem('music-layout') === 'cards' ? 'cards' : 'list',
   data: null,
   tab: 'song', // song | artist | album
   favoriteOnly: false,
@@ -2245,11 +2289,28 @@ function jumpMusicLetter(letter) {
   });
 }
 
+function musicSongCover(song) {
+  const ext = String(song.ext || '').replace('.', '').toUpperCase();
+  const core = window.__TAURI__?.core;
+  const nas = song.path?.startsWith('nas:');
+  const video = /^(mp4|mov|m4v|webm|mkv|avi|ts|m2ts|wmv|flv|mpg|mpeg|ogv)$/i.test(ext);
+  const frameKey = 'frame5-visible-v2:' + song.key + '|' + (song.stamp || '');
+  const cached = songFrames.get(frameKey);
+  const frameSource = video && core && !cached ? (nas
+    ? core.convertFileSrc('/stream', 'nas') + '?path=' + encodeURIComponent(song.path.slice(4))
+    : core.convertFileSrc(song.path)) : '';
+  const art = cached || song.art || (nas && core ? core.convertFileSrc('/thumbnail', 'nas') + '?thumb=1&path=' + encodeURIComponent(song.path.slice(4)) : '');
+  const coverImage = frameSource ? `<img alt="" data-frame="${esc(frameSource)}" data-frame-key="${esc(frameKey)}" ${nas ? `data-nas-path="${esc(song.path.slice(4))}"` : ''}>`
+    : art ? `<img alt="" decoding="async" data-cover-src="${esc(art)}">` : '';
+  return `<span class="song-cover" aria-hidden="true">${icon('note', 20)}${coverImage}</span>`;
+}
+
 function musicSongRow(song, i) {
   const on = musicIsCurrent(song);
   const ext = String(song.ext || '').replace('.', '').toUpperCase();
+  const cover = musicSongCover(song);
   return `<button class="mtr${on ? ' on' : ''}" data-act="mplay" data-key="${esc(song.key)}" data-initial="${musicSongInitial(song)}">
-    <span class="c-no">${i + 1}</span>
+    <span class="c-no" title="${i + 1}">${cover}</span>
     <span class="c-title"><i class="meq song-playing" aria-label="正在播放" hidden><b></b><b></b><b></b><b></b></i><b>${esc(song.title)}</b>${ext ? `<i class="fmt">${ext}</i>` : ''}</span>
     <span class="c-artist">${esc(song.artist || '未知歌手')}</span>
     <span class="c-album">${esc(song.album || '单曲')}</span>
@@ -2298,8 +2359,8 @@ function musicBodyHTML() {
   if (!songs.length) {
     return `<div class="empty"><h3>没有匹配的歌曲</h3><p>换个歌手/专辑，或清空筛选条件。</p></div>`;
   }
-  return `${musicAlphabetHTML(songs)}<div class="mtable">
-    <div class="mtr head"><span class="c-no">#</span><span class="c-title">歌曲</span><span class="c-artist">歌手</span><span class="c-album">专辑</span><span class="c-dur">时长</span></div>
+  return `${musicAlphabetHTML(songs)}<div class="mtable ${MUSIC.layout === 'cards' ? 'song-cards' : ''}">
+    <div class="mtr head"><span class="c-no">封面</span><span class="c-title">歌曲</span><span class="c-artist">歌手</span><span class="c-album">专辑</span><span class="c-dur">时长</span></div>
     <div class="mtbody">${songs.map((s, i) => musicSongRow(s, i)).join('')}</div>
   </div>`;
 }
@@ -2371,12 +2432,88 @@ function musicPageHTML() {
       <button class="mp-tab ${MUSIC.tab === 'song' ? 'on' : ''}" data-act="mtab" data-mtab="song">歌曲 <i>${st.songs || 0}</i></button>
       <button class="mp-tab ${MUSIC.tab === 'artist' ? 'on' : ''}" data-act="mtab" data-mtab="artist">歌手 <i>${st.artists || 0}</i></button>
       <button class="mp-tab ${MUSIC.tab === 'album' ? 'on' : ''}" data-act="mtab" data-mtab="album">专辑 <i>${albumCards}</i></button>
+      ${MUSIC.tab === 'song' ? ['list', 'cards'].map(layout =>
+        `<button class="mp-tab ${layout === MUSIC.layout ? 'on' : ''}" data-act="music-layout" data-layout="${layout}" aria-pressed="${layout === MUSIC.layout}">${layout === 'list' ? '列表' : '卡片'}</button>`).join('') : ''}
       <span class="mp-count">${MUSIC.tab === 'song' ? `当前 ${songs.length} 首` : ''}</span>
     </div>
 
     ${musicFiltersHTML()}
     <div class="mp-body" id="mpBody">${musicBodyHTML()}</div>
   </div>`;
+}
+
+const groupArtPending = new Map();
+let groupObserver;
+let groupQueue = [];
+let groupWorkers = 0;
+
+async function fillGroupArtwork(card) {
+  const artistCard = card.dataset.act === 'martist';
+  const artist = artistCard ? card.dataset.name : card.dataset.artist;
+  const album = artistCard ? '' : card.dataset.name;
+  const key = 'lingjing.group-art.v1.' + JSON.stringify([artist, album]);
+  let entry;
+  try { entry = JSON.parse(localStorage.getItem(key)); } catch (_) {}
+  let url = entry?.url;
+  if (!entry || Date.now() >= entry.until) {
+    let pending = groupArtPending.get(key);
+    if (!pending) {
+      pending = window.__TAURI__.core.invoke('group_artwork', {artist, album}).then(url => {
+        const ttl = url ? 30 * 86400000 : 86400000;
+        try { localStorage.setItem(key, JSON.stringify({url, until: Date.now() + ttl})); } catch (_) {}
+        return url;
+      }).finally(() => groupArtPending.delete(key));
+      groupArtPending.set(key, pending);
+    }
+    url = await pending;
+  }
+  if (!url || !card.isConnected) return;
+  const img = new Image();
+  img.onload = () => {
+    if (!card.isConnected) return;
+    const holder = card.querySelector(artistCard ? '.mart-av' : '.malb-art');
+    const layer = holder.querySelector('i') || document.createElement('i');
+    layer.style.backgroundImage = 'url(' + JSON.stringify(url) + ')';
+    if (artistCard) holder.append(layer); else holder.prepend(layer);
+    if (!artistCard) {
+      holder.querySelector('.malb-disc')?.remove();
+      holder.classList.replace('no-cover', 'has-cover');
+    }
+  };
+  img.onerror = () => { try { localStorage.removeItem(key); } catch (_) {} };
+  img.src = url;
+}
+
+function pumpGroupArtwork() {
+  while (groupWorkers < 3 && groupQueue.length) {
+    const card = groupQueue.shift();
+    if (!card.isConnected) continue;
+    groupWorkers++;
+    fillGroupArtwork(card).catch(() => {}).finally(() => { groupWorkers--; pumpGroupArtwork(); });
+  }
+}
+
+function observeGroupArtwork() {
+  groupObserver?.disconnect();
+  groupQueue = [];
+  if (!window.__TAURI__ || !['album','artist'].includes(MUSIC.tab)) return;
+  const artistView = MUSIC.tab === 'artist';
+  const nasGroups = new Set((MUSIC.data?.songs || []).filter(s => s.path?.startsWith('nas:'))
+    .map(s => JSON.stringify([s.artist, artistView ? '' : s.album])));
+  groupObserver = new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      groupObserver.unobserve(target);
+      groupQueue.push(target);
+    }
+    pumpGroupArtwork();
+  }, {rootMargin:'120px'});
+  for (const card of document.querySelectorAll(artistView ? '#mpBody .mart' : '#mpBody .malb')) {
+    const artist = artistView ? card.dataset.name : card.dataset.artist;
+    const album = artistView ? '' : card.dataset.name;
+    if (artist && artist !== '未知歌手' && nasGroups.has(JSON.stringify([artist,album])) &&
+        (artistView || card.querySelector('.no-cover'))) groupObserver.observe(card);
+  }
 }
 
 function paintMusic() {
@@ -2386,6 +2523,8 @@ function paintMusic() {
   const scroller = $('#main');
   const top = scroller ? scroller.scrollTop : 0;
   view.innerHTML = musicPageHTML();
+  observeGroupArtwork();
+  observeSongFrames();
   syncTopbarSearch();
   syncMusicPlayback();
   if (scroller) scroller.scrollTop = top;
@@ -2395,6 +2534,8 @@ function paintMusicBody() {
   const body = $('#mpBody');
   if (!body) return paintMusic();
   body.innerHTML = musicBodyHTML();
+  observeGroupArtwork();
+  observeSongFrames();
   syncMusicPlayback();
   const counter = $('.mp-count');
   if (counter && MUSIC.tab === 'song') counter.textContent = `当前 ${musicFiltered().length} 首`;
@@ -2453,6 +2594,7 @@ async function playMusicKey(key, list) {
   const songs = list || musicFiltered();
   const idx = songs.findIndex((s) => s.key === key);
   if (idx < 0) return;
+  if (songs[idx].video) return openPlayer(songs[idx].id, songs[idx].ep || 0);
   await openAudio(songs[idx].id, songs[idx].ep, null, { queue: songs.map(songToQueueItem), index: idx });
 }
 
@@ -2475,6 +2617,8 @@ function songToQueueItem(s) {
  * 视频那套（画质/倍速/全屏/画中画/选集/字幕）在这里一个都不存在。
  */
 const AU = {
+  requestId: 0,
+  source: null,
   el: null,
   data: null,
   queue: [],
@@ -2522,11 +2666,13 @@ async function restoreAudioSession(opts = {}) {
     AU.index = AU.queue.findIndex(t => t.id === selected.id && t.ep === selected.ep);
     AU.mode = AU_MODES.some(mode => mode.id === saved.mode) ? saved.mode : 'order';
     const el = auEl();
-    el.volume = Math.max(0, Math.min(1, Number(saved.volume) || 0));
+    el.volume = Number.isFinite(saved.volume) ? Math.max(0, Math.min(1, saved.volume)) : 1;
     el.muted = !!saved.muted;
     el.defaultPlaybackRate = el.playbackRate = AU_RATES.includes(saved.rate) ? saved.rate : 1;
     syncAuMode();
-    await loadAuTrack(AU.index, { autoplay: !!opts.playPage || !!saved.playing, resume: Math.max(0, Number(saved.position) || 0) });
+    const requestId = ++AU.requestId;
+    await loadAuTrack(AU.index, { requestId, autoplay: !!opts.playPage || !!saved.playing, resume: Math.max(0, Number(saved.position) || 0) });
+    if (requestId !== AU.requestId) return;
     if (!AU.data) { AU.queue = []; AU.index = -1; return; }
     if (opts.playPage || saved.open) showAudioPage(); else syncMiniBar();
     if (state.route.name === 'list' && state.route.type === 'music' && MUSIC.data) { paintMusic(); scrollToCurrentMusic(); }
@@ -2591,36 +2737,39 @@ async function openPlayback(itemId, epIndex = 0) {
   const navigationVersion = routeVersion;
   const it = allItems().find((i) => i.id === itemId);
   if (it) return it.type === 'music' ? openAudio(itemId, epIndex) : openPlayer(itemId, epIndex);
+  const requestId = ++AU.requestId;
   try {
     const d = await api(`/api/play?item=${encodeURIComponent(itemId)}&ep=${epIndex}`);
-    if (navigationVersion !== routeVersion) return;
+    if (requestId !== AU.requestId || navigationVersion !== routeVersion) return;
     if (d && d.audio) return openAudio(itemId, epIndex, d);
   } catch (e) {
     /* 让视频播放器去报错 */
   }
-  if (navigationVersion === routeVersion) return openPlayer(itemId, epIndex);
+  if (requestId === AU.requestId && navigationVersion === routeVersion) return openPlayer(itemId, epIndex);
 }
 
 async function openAudio(itemId, epIndex = 0, preloaded = null, opts = {}) {
   const navigationVersion = routeVersion;
+  const requestId = ++AU.requestId;
   let d = preloaded;
   if (!d) {
     try {
       d = await api(`/api/play?item=${encodeURIComponent(itemId)}&ep=${epIndex}`);
     } catch (e) {
+      if (requestId !== AU.requestId) return;
       toast(e.message || '无法播放');
       return;
     }
   }
-  if (navigationVersion !== routeVersion) return;
+  if (requestId !== AU.requestId || navigationVersion !== routeVersion) return;
   if (!d.playable) {
     toast('该音频编码暂不支持播放，请安装 ffmpeg 后重试');
     return;
   }
+  if (d.audio === false) return openPlayer(itemId, epIndex);
   // 关闭视频播放器（两者互斥，避免同时出声）
   if (!$('#player').hidden) closePlayer();
 
-  AU.data = d;
   if (opts.queue && opts.queue.length) {
     AU.queue = opts.queue.slice();
     AU.index = opts.index !== undefined ? opts.index : AU.queue.findIndex((t) => t.id === d.itemId && t.ep === d.epIndex);
@@ -2632,8 +2781,8 @@ async function openAudio(itemId, epIndex = 0, preloaded = null, opts = {}) {
     if (AU.index < 0) AU.index = 0;
   }
 
-  await loadAuTrack(AU.index, { autoplay: true, data: d });
-  if (navigationVersion !== routeVersion) return;
+  await loadAuTrack(AU.index, { requestId, autoplay: true, data: d });
+  if (requestId !== AU.requestId || navigationVersion !== routeVersion) return;
   if (state.route.name === 'list' && state.route.type === 'music') hideAudioPage();
   else showAudioPage();
 }
@@ -2641,65 +2790,106 @@ async function openAudio(itemId, epIndex = 0, preloaded = null, opts = {}) {
 async function loadAuTrack(i, opts = {}) {
   const t = AU.queue[i];
   if (!t) return;
-  const el = auEl();
-
+  const requestId = opts.requestId ?? ++AU.requestId;
   let d = opts.data;
   if (!d || d.itemId !== t.id || Number(d.epIndex) !== Number(t.ep)) {
     try {
       d = await api(`/api/play?item=${encodeURIComponent(t.id)}&ep=${t.ep || 0}`);
     } catch (e) {
+      if (requestId !== AU.requestId) return;
       toast(e.message || '加载失败');
       return;
     }
   }
+  if (requestId !== AU.requestId) return;
   if (!d.playable) {
     toast('该音频编码暂不支持播放');
     return;
   }
 
+  if (d.audio === false) return openPlayer(t.id, t.ep || 0);
   AU.index = i;
   AU.offset = 0;
   AU.lastSave = 0;
   AU.data = d;
   paintAudioPage(d, t);
-  if (AU.resumeHandler) el.removeEventListener('loadedmetadata', AU.resumeHandler);
-  const resume = Math.max(0, Math.min(opts.resume || 0, d.duration || opts.resume || 0));
-  AU.offset = d.mode === 'direct' ? 0 : resume;
-  AU.pendingPosition = resume;
-  AU.resumeHandler = () => {
-    if (d.mode === 'direct' && resume) el.currentTime = Math.min(resume, Number.isFinite(el.duration) ? el.duration : resume);
-    AU.pendingPosition = null;
-    updateAuBar();
-    persistAudioSession(true);
-  };
-  el.addEventListener('loadedmetadata', AU.resumeHandler, { once: true });
-  // 远程音频经 Web Audio 输出时，必须在设置 src 前发起 CORS 请求。
-  if (d.song?.onlineSource && /^https?:\/\//i.test(d.url) && !d.song.stream?.startsWith('http://asset.localhost')) {
-    el.crossOrigin = 'anonymous';
-  } else {
-    el.removeAttribute('crossorigin');
-  }
-  el.src = d.mode === 'direct' ? d.url : `${d.url}&start=${Math.floor(resume)}`;
-  el.load();
-  try {
-    el.currentTime = 0;
-  } catch (e) {
-    /* ignore */
-  }
+  const backups = (d.song?.backups || []).map(path => window.__TAURI__.core.convertFileSrc(path));
+  const urls = [...new Set([d.url, ...backups])];
+  setAudioSource({ urls, index: 0, retry: false, autoplay: opts.autoplay !== false }, opts.resume);
   // 进歌就静默搜歌词（服务端有缓存，切歌不心疼）；失败也不打扰用户
   loadLyrics(t).catch(() => {});
-  if (opts.autoplay !== false) {
-    el.play().catch(error => {
-      setAuPlaying(false);
-      toast(error.name === 'NotAllowedError' ? '点一下播放键开始播放' : '音频加载失败，请检查网络或重试');
-    });
-  }
   syncMediaSession(d, t);
   try {
     if (AU.open) history.replaceState(null, '', `#/play/${t.id}/${t.ep || 0}`);
   } catch (e) {
     /* ignore */
   }
+}
+
+// 切歌和切换备用源都会取消旧 play()。每次换源单独标记，避免旧回调干扰当前播放。
+function setAudioSource(source, position = 0) {
+  const el = auEl();
+  const d = AU.data;
+  AU.source = source;
+  const url = source.urls[source.index];
+  if (AU.resumeHandler) el.removeEventListener('loadedmetadata', AU.resumeHandler);
+  const resume = Math.max(0, Math.min(position || 0, d.duration || position || 0));
+  AU.offset = d.mode === 'direct' ? 0 : resume;
+  AU.pendingPosition = resume;
+  AU.resumeHandler = () => {
+    if (AU.source !== source) return;
+    if (d.mode === 'direct' && resume) el.currentTime = Math.min(resume, Number.isFinite(el.duration) ? el.duration : resume);
+    AU.pendingPosition = null;
+    updateAuBar();
+    persistAudioSession(true);
+  };
+  el.addEventListener('loadedmetadata', AU.resumeHandler, { once: true });
+  // Web Audio 需要跨域授权，本地 asset 和群晖 nas 也是独立来源。
+  el.crossOrigin = 'anonymous';
+  el.src = d.mode === 'direct' ? url : `${url}&start=${Math.floor(resume)}`;
+  if (source.autoplay) playAudio();
+}
+
+function playAudio() {
+  const el = auEl();
+  const source = AU.source;
+  if (!source) return;
+  if (source.failed || el.error) {
+    loadAuTrack(AU.index, { autoplay: true, resume: AU.pendingPosition ?? auCurrentTime() });
+    return;
+  }
+  source.autoplay = true;
+  el.play().catch(error => {
+    if (source !== AU.source || error.name === 'AbortError' || source.failed) return;
+    if (el.error || error.name === 'NotSupportedError') return handleAudioError();
+    syncAuPlayIcon();
+    toast(error.name === 'NotAllowedError' ? '点一下播放键开始播放' : '播放失败，请点击播放重试');
+  });
+}
+
+function handleAudioError() {
+  const el = auEl();
+  const source = AU.source;
+  if (!source || source.failed) return;
+  source.failed = true;
+  const position = AU.pendingPosition ?? auCurrentTime();
+  if (source.autoplay && !source.retry && el.error?.code === 2) {
+    return setAudioSource({ ...source, failed: false, retry: true }, position);
+  }
+  if (source.index + 1 < source.urls.length) {
+    return setAudioSource({ ...source, failed: false, index: source.index + 1, retry: false }, position);
+  }
+  AU.pendingPosition = position;
+  el.pause();
+  syncAuPlayIcon();
+  syncMiniBar();
+  persistAudioSession(true);
+  toast('播放失败，请检查网络或音频文件，点击播放重试');
+}
+
+function pauseAudio() {
+  if (AU.source) AU.source.autoplay = false;
+  auEl().pause();
 }
 
 // 用同一个可中断动画衔接展开/收起，快速反向操作从当前画面继续。
@@ -2778,6 +2968,8 @@ function hideAudioPage() {
 }
 
 function stopAudio() {
+  AU.requestId++;
+  AU.source = null;
   const el = auEl();
   if (el) {
     el.pause();
@@ -3115,13 +3307,6 @@ function syncAuPlayIcon() {
   if (art) art.classList.toggle('is-playing', !paused);
 }
 
-function setAuPlaying(on) {
-  const el = auEl();
-  if (!el) return;
-  if (on) el.play().catch(() => {});
-  else el.pause();
-}
-
 function auToggle() {
   const el = auEl();
   if (!el) return;
@@ -3131,8 +3316,8 @@ function auToggle() {
     else toast('音乐库中还没有歌曲');
     return;
   }
-  if (el.paused) el.play().catch(() => {});
-  else el.pause();
+  if (el.paused || el.error) playAudio();
+  else pauseAudio();
 }
 
 function auNextIndex(step = 1) {
@@ -3151,7 +3336,7 @@ function auNext(manual) {
   if (!manual && AU.mode === 'single') {
     const el = auEl();
     el.currentTime = 0;
-    el.play().catch(() => {});
+    playAudio();
     return;
   }
   loadAuTrack(auNextIndex(1), { autoplay: true });
@@ -3364,9 +3549,7 @@ function auSeek(sec) {
     }
   } else {
     // 转码流不支持 range：带 start 重新起流
-    AU.offset = target;
-    el.src = `${d.url}&start=${Math.floor(target)}`;
-    el.play().catch(() => {});
+    setAudioSource({ ...AU.source, autoplay: true }, target);
   }
   updateAuBar();
   persistAudioSession(true);
@@ -3456,8 +3639,8 @@ function syncMediaSession(d, t) {
         /* ignore */
       }
     };
-    set('play', () => auEl().play().catch(() => {}));
-    set('pause', () => auEl().pause());
+    set('play', playAudio);
+    set('pause', pauseAudio);
     set('previoustrack', () => auPrev());
     set('nexttrack', () => auNext(true));
     set('seekbackward', () => auSeek(Math.max(0, auEl().currentTime - 10)));
@@ -3532,35 +3715,13 @@ function bindAudio() {
     updateAuBar();
   });
   el.addEventListener('ended', () => {
+    if (!el.ended) return;
     syncMusicPlayback();
     saveAuProgress(true);
-    if (!AU.queue.length) return;
-    if (AU.mode === 'single') {
-      el.currentTime = 0;
-      el.play().catch(() => {});
-      return;
-    }
-    const next = auNextIndex(1);
-    if (next >= 0) loadAuTrack(next, { autoplay: true });
+    auNext(false);
   });
   el.addEventListener('error', () => {
-    if (!el.currentSrc) return;
-    const data = AU.data;
-    if (data?.song?.backups?.length && !data.usedBackup && /^https?:/.test(data.url)) {
-      data.usedBackup = true;
-      const local = window.__TAURI__.core.convertFileSrc(data.song.backups[0]);
-      const position = el.currentTime;
-      el.removeAttribute('crossorigin');
-      el.src = local;
-      if (position > 0) el.currentTime = position;
-      el.play().catch(() => toast('备用音源暂时无法播放'));
-      return;
-    }
-    el.pause();
-    syncAuPlayIcon();
-    syncMiniBar();
-    persistAudioSession(true);
-    toast('播放失败，请检查网络或音频文件，点击播放重试');
+    if (el.error) handleAudioError();
   });
 
   // 进度条拖动
@@ -3749,7 +3910,8 @@ function bindAudio() {
       return;
     }
     if (act === 'mute') {
-      el.muted = !el.muted;
+      if (!el.volume) { el.volume = 0.8; el.muted = false; }
+      else el.muted = !el.muted;
       syncMiniVolume();
       return toast(el.muted ? '静音' : '取消静音', 900);
     }
@@ -3837,6 +3999,7 @@ function bindAudio() {
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault();
+      el.muted = false;
       el.volume = Math.min(1, el.volume + 0.05);
       return toast(`音量 ${Math.round(el.volume * 100)}%`, 800);
     }
@@ -3850,7 +4013,8 @@ function bindAudio() {
     if (low === 'p') return auPrev();
     if (low === 'l') return setLyricView(!LY.on);
     if (low === 'm') {
-      el.muted = !el.muted;
+      if (!el.volume) { el.volume = 0.8; el.muted = false; }
+      else el.muted = !el.muted;
       syncMiniVolume();
       toast(el.muted ? '静音' : '取消静音', 900);
     }
@@ -4299,7 +4463,13 @@ async function onClick(e) {
       toast('没有可播放的歌曲');
       return;
     }
-    openAudio(songs[0].id, songs[0].ep || 0, null, { queue: songs.map(songToQueueItem), index: 0 });
+    playMusicKey(songs[0].key, songs);
+    return;
+  }
+  if (act === 'music-layout') {
+    MUSIC.layout = el.dataset.layout;
+    localStorage.setItem('music-layout', MUSIC.layout);
+    paintMusic();
     return;
   }
   if (act === 'mtab') {
@@ -4900,4 +5070,146 @@ document.addEventListener('keydown', event => {
     state.boot.needLogin = false;
     go('#/settings');
   }
+}, true);
+
+const songFrames = new Map();
+const frameQueue = [];
+let frameWorkers = 0;
+
+function extractSongFrame(img) {
+  return new Promise(resolve => {
+    const video = document.createElement('video');
+    video.crossOrigin = 'anonymous';
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    const finish = () => {
+      clearTimeout(timer);
+      video.onerror = video.onloadeddata = video.onseeked = null;
+      video.removeAttribute('src');
+      video.load();
+      resolve();
+    };
+    const timer = setTimeout(finish, 18000);
+    video.onerror = finish;
+    let retries = 0;
+    const capture = () => {
+      let seeking = false;
+      try {
+        if (!video.videoWidth || !video.videoHeight) return;
+        const canvas = document.createElement('canvas');
+        const side = Math.min(video.videoWidth, video.videoHeight);
+        canvas.width = canvas.height = Math.min(240, side);
+        const context = canvas.getContext('2d');
+        context.drawImage(video, (video.videoWidth - side) / 2, (video.videoHeight - side) / 2,
+          side, side, 0, 0, canvas.width, canvas.height);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        let samples = 0, dark = 0;
+        for (let i = 0; i < pixels.length; i += 16) {
+          samples++;
+          if (0.2126 * pixels[i] + 0.7152 * pixels[i + 1] + 0.0722 * pixels[i + 2] < 26) dark++;
+        }
+        if (dark >= samples * 0.96) {
+          const next = Math.min(video.duration * 0.9, [1, 3, 8, 16, 30, video.duration / 2][retries++]);
+          if (next > video.currentTime + 0.01 && img.isConnected && img.hasAttribute('data-visible')) {
+            video.onseeked = capture;
+            video.currentTime = next;
+            seeking = true;
+          }
+          return;
+        }
+        const jpeg = canvas.toDataURL('image/jpeg', 0.8);
+        if (songFrames.size >= 512) songFrames.delete(songFrames.keys().next().value);
+        songFrames.set(img.dataset.frameKey, jpeg);
+        img.src = jpeg;
+        frameDatabase.then(db => db?.transaction('frames', 'readwrite').objectStore('frames').put(jpeg, img.dataset.frameKey)).catch(() => {});
+      } finally { if (!seeking) finish(); }
+    };
+    video.onloadeddata = () => {
+      video.onloadeddata = null;
+      // WebView 未提供源帧率，回退时按 25 fps 估算位置。
+      const target = Math.min(4 / 25, video.duration / 2);
+      if (!(target > 0)) return capture();
+      video.onseeked = capture;
+      video.currentTime = target;
+    };
+    video.src = img.dataset.frame;
+  });
+}
+
+const frameDatabase = new Promise(resolve => {
+  const request = indexedDB.open('lingjing-video-frames', 1);
+  request.onupgradeneeded = () => request.result.createObjectStore('frames');
+  request.onsuccess = () => resolve(request.result);
+  request.onerror = () => resolve(null);
+});
+async function restoreOrExtractFrame(img) {
+  const db = await frameDatabase;
+  const cached = db && await new Promise(resolve => {
+    const request = db.transaction('frames').objectStore('frames').get(img.dataset.frameKey);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => resolve(null);
+  });
+  if (!img.isConnected || !img.hasAttribute('data-visible')) return;
+  if (cached) img.src = cached;
+  else if (img.dataset.nasPath) {
+    try {
+      const bytes = await window.__TAURI__.core.invoke('nas_video_frame', {path: img.dataset.nasPath});
+      const jpeg = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(new Blob([bytes], {type:'image/jpeg'}));
+      });
+      img.src = jpeg;
+      db?.transaction('frames', 'readwrite').objectStore('frames').put(jpeg, img.dataset.frameKey);
+    } catch (_) {
+      if (img.isConnected && img.hasAttribute('data-visible')) await extractSongFrame(img);
+    }
+  } else await extractSongFrame(img);
+}
+let frameObserver;
+function observeSongFrames(container = $('#mpBody')) {
+  frameObserver?.disconnect();
+  frameQueue.length = 0;
+  if (!container) return;
+  frameObserver = new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      const img = entry.target;
+      if (!entry.isIntersecting || !entry.intersectionRatio) {
+        img.removeAttribute('data-visible');
+        const queued = frameQueue.indexOf(img);
+        if (queued >= 0) frameQueue.splice(queued, 1);
+        continue;
+      }
+      img.setAttribute('data-visible', '');
+      if (img.dataset.coverSrc) {
+        img.src = img.dataset.coverSrc;
+        frameObserver.unobserve(img);
+      } else if (!img.src && !img.dataset.working && !frameQueue.includes(img)) {
+        frameQueue.push(img);
+      }
+    }
+    loadSongFrames();
+  }, {root: container.id === 'ppRecoRow' ? container : document.querySelector('#main'), rootMargin:'0px', threshold:0.001});
+  container.querySelectorAll('img[data-frame], img[data-cover-src]').forEach(img => frameObserver.observe(img));
+}
+function loadSongFrames() {
+  while (frameWorkers < 2 && frameQueue.length) {
+    const img = frameQueue.shift();
+    if (!img.isConnected) continue;
+    img.dataset.working = '1';
+    frameWorkers++;
+    restoreOrExtractFrame(img).catch(() => {}).finally(() => {
+      delete img.dataset.working;
+      if (img.getAttribute('src')) frameObserver?.unobserve(img);
+      frameWorkers--;
+      loadSongFrames();
+    });
+  }
+}
+document.addEventListener('error', event => {
+  const img = event.target;
+  if (!img.matches?.('.song-cover img')) return;
+  img.remove();
 }, true);
