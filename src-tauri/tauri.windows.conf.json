@@ -1,4 +1,5 @@
 {
+  "bundle": { "targets": ["nsis"] },
   "app": {
     "windows": [
       {
